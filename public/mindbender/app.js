@@ -15,15 +15,21 @@
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
   // The Settings dialog's choices, kept in this browser. first: stop at the first shortest
-  // solution (the default; every shorter length is still searched in full) or list them all.
+  // solution (every shorter length is still searched in full) or find them all (the default:
+  // the mouse's best solution can only be picked from all of them).
+  // v: a save from before version 2 holds first as it was by default then; it is dropped once.
   // threads: 0 = auto.
   // speed: the guided replay's pace (SPEEDS, the button beside Play).
   // onBoard: the wand's routes (mouse-route.js) keep the mouse on the board, as a phone must;
   // off, a drag may run past the edge when that is shorter.
   // diagonal: a drag of 2 or more may, once its lane locks, head off the lane towards the next
   // press (the library's free drags); off (the default), every drag goes straight along its lane.
-  const settings = { first: true, threads: 0, speed: 'normal', onBoard: true, diagonal: false };
-  try { Object.assign(settings, JSON.parse(localStorage.getItem('mb-settings') || '{}')); } catch { /* storage blocked */ }
+  const settings = { v: 2, first: false, threads: 0, speed: 'normal', onBoard: true, diagonal: false };
+  try {
+    const saved = JSON.parse(localStorage.getItem('mb-settings') || '{}');
+    if (!(saved.v >= 2)) delete saved.first;
+    Object.assign(settings, saved, { v: 2 });
+  } catch { /* storage blocked */ }
   const saveSettings = () => {
     try { localStorage.setItem('mb-settings', JSON.stringify(settings)); } catch { /* storage blocked */ }
   };
@@ -2949,17 +2955,22 @@
   }
 
   // A game puzzle: every shortest solution, from solutions/ (the desktop solver's answers).
+  let viewing = null;
   async function viewKnown(p) {
+    if (viewing && onBoards(viewing)) return;      // already loading this one
     const r = { cancelled: false, t0: performance.now(), boards: { start: cloneBoard(state.start), goal: cloneBoard(state.goal) }, follows: false };
+    viewing = r;
     try {
       const resp = await fetch(`solutions/${p.name}.txt`);
       if (!resp.ok) throw new Error(`could not load solutions/${p.name}.txt (${resp.status})`);
       const text = await resp.text();
       if (!onBoards(r)) return;         // another puzzle was opened meanwhile
       const count = text.split('\n').filter(Boolean).length;
-      finish(r, { depth: p.moves, count, text, threads: 0, maxDepth: p.moves, known: true });
+      await finish(r, { depth: p.moves, count, text, threads: 0, maxDepth: p.moves, known: true });
     } catch (err) {
       showError(`The solutions could not be loaded: ${err.message}`);
+    } finally {
+      if (viewing === r) viewing = null;
     }
   }
 
@@ -3005,7 +3016,7 @@
         // 5x5 (chuzzle2_5x5/): one search from both ends, every solution, a second or two
         setProgress(`Searching up to ${maxDepth} moves`, null);
         const r5 = await w0.call('solve5', { start: spec.start, goal: spec.goal, maxDepth, list: 100000 });
-        finish(thisRun, r5.depth < 0 ? { depth: -1, threads: 1, maxDepth }
+        await finish(thisRun, r5.depth < 0 ? { depth: -1, threads: 1, maxDepth }
           : { depth: r5.depth, count: r5.count, text: r5.text, threads: 1, maxDepth, first: false });
         return;
       }
@@ -3013,11 +3024,11 @@
       setProgress(`Up to ${Math.min(6, maxDepth)} moves`, null);
       const small = await w0.call('small', { maxDepth });
       if (small.depth >= 0) {
-        finish(thisRun, { depth: small.depth, count: small.count, text: small.text, threads: 1, maxDepth, first });
+        await finish(thisRun, { depth: small.depth, count: small.count, text: small.text, threads: 1, maxDepth, first });
         return;
       }
       if (maxDepth <= 6) {
-        finish(thisRun, { depth: -1, threads: 1, maxDepth });
+        await finish(thisRun, { depth: -1, threads: 1, maxDepth });
         return;
       }
       setProgress('Building tables', null);
@@ -3064,11 +3075,11 @@
         });
         const count = res.reduce((s, r) => s + r.count, 0);
         if (count > 0) {
-          finish(thisRun, { depth: d, count, text: res.map((r) => r.text).join(''), threads: n, maxDepth, first });
+          await finish(thisRun, { depth: d, count, text: res.map((r) => r.text).join(''), threads: n, maxDepth, first });
           return;
         }
       }
-      finish(thisRun, { depth: -1, threads: n, maxDepth });
+      await finish(thisRun, { depth: -1, threads: n, maxDepth });
     } catch (err) {
       if (!thisRun.cancelled) {
         showError(location.protocol === 'file:'
@@ -3106,15 +3117,18 @@
     let costs = null;
     if (lines.length > 1) {
       const ranked = await rankByMouse(lines, r.boards.start, (f) => {
-        if (!onBoards(r)) return;
-        $('status').textContent = `Sorting ${lines.length.toLocaleString()} solutions by mouse travel · ${Math.floor(f * 100)}%`;
-      });
-      if (r.cancelled) return;
+        const text = `Sorting ${lines.length.toLocaleString()} solutions by mouse travel · ${Math.floor(f * 100)}%`;
+        if (run === r) setProgress(text, f);
+        else if (onBoards(r)) $('status').textContent = text;
+      }, () => r.cancelled || (res.known && !onBoards(r)));
+      // cancelled, or a game puzzle left while its solutions were sorted: View loads them again
+      if (!ranked) return;
       lines = ranked.map((x) => x[1]);
       costs = ranked.map((x) => x[0]);
     }
     const done = { ...res, lines, costs, secs, summary, boards: r.boards, follows: r.follows };
     if (!onBoards(r)) {
+      if (res.known) return;
       awayResult = done;                // shown when its puzzle is (status line: "show it")
       if (!run) idleStatus();
       return;
@@ -3130,8 +3144,9 @@
     : null);
 
   // The solutions by mouse travel, least first (ties by name): [cost, line]. In slices of
-  // ~40 ms so the page keeps drawing (11-1 has 6,877 solutions, ~0.3 ms each).
-  async function rankByMouse(lines, start, onProgress) {
+  // ~40 ms so the page keeps drawing (4-5 has the most, 57,663: ~2 s).
+  // null once stop() says so.
+  async function rankByMouse(lines, start, onProgress, stop = () => false) {
     if (!self.MB_ROUTE) return lines.map((l) => [0, l]);
     const out = [];
     let t = performance.now();
@@ -3141,18 +3156,23 @@
       if (performance.now() - t > 40) {
         onProgress(i / lines.length);
         await new Promise((resolve) => setTimeout(resolve, 0));
+        if (stop()) return null;
         t = performance.now();
       }
     }
+    if (stop()) return null;
     return out.sort((a, b) => (Math.abs(a[0] - b[0]) > 1e-9 ? a[0] - b[0] : a[1] < b[1] ? -1 : 1));
   }
 
   // The setting changed: the routes change, so the order may too.
+  let rerank = 0;
   async function rerankShown() {
+    const me = ++rerank;
     if (!result || !result.lines || !result.lines.length) return;
     const keep = result;
-    const ranked = await rankByMouse(keep.lines, keep.boards.start, () => {});
-    if (result !== keep) return;
+    // a newer change of the settings, or another result, ends this one
+    const ranked = await rankByMouse(keep.lines, keep.boards.start, () => {}, () => me !== rerank || result !== keep);
+    if (!ranked) return;
     showResult({ ...keep, lines: ranked.map((x) => x[1]), costs: ranked.map((x) => x[0]) });
   }
 
@@ -3585,8 +3605,7 @@
   }
 
   // The replay's next move, by hand: between the wand's drags (it stops a playing replay), any
-  // row or column of the replay board drags as in the game (in game pixels,
-  // a cell 80):
+  // row or column of the replay board drags as in the game (in game pixels, a cell 80):
   // - a press becomes a drag once the mouse is more than 2 pixels from it; then a row if it went
   //   further across than down, else a column (a tie: a column), the lane under the mouse;
   // - each mouse step moves the lane by that step, a 2x2 lane only until the 2x2 meets an edge;
